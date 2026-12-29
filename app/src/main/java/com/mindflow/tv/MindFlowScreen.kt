@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
@@ -104,18 +105,24 @@ fun MindFlowRoot() {
     val context = LocalContext.current
     val activity = context as Activity
     val prefs = remember { context.getSharedPreferences("mindflow", Context.MODE_PRIVATE) }
-    var session by remember { mutableStateOf(readSession(prefs)) }
+    val savedAuth = remember { readAuth(prefs) }
+    var session by remember {
+        mutableStateOf(readSession(prefs).let { if (savedAuth == null) it.copy(signedIn = false) else it })
+    }
     var draft by remember { mutableStateOf(session.enabledIds) }
     var screen by remember {
         mutableStateOf<Screen>(
             when {
-                !session.signedIn -> Screen.Login
+                savedAuth == null || !session.signedIn -> Screen.Login
                 !session.confirmed -> Screen.Playlists
                 else -> Screen.Main
             },
         )
     }
     var pending by remember { mutableStateOf<Playlist?>(null) }
+    var library by remember { mutableStateOf(if (savedAuth == null) emptyList() else readLibrary(prefs)) }
+    var libraryLoading by remember { mutableStateOf(false) }
+    var libraryError by remember { mutableStateOf<String?>(null) }
     var videoUri by remember { mutableStateOf(prefs.getString("videoUri", null)?.let(Uri::parse)) }
     var videoName by remember { mutableStateOf(videoUri?.let { displayName(context, it) }) }
 
@@ -133,6 +140,30 @@ fun MindFlowRoot() {
         if (uri != null) rememberVideo(uri)
     }
 
+    LaunchedEffect(screen) {
+        if (screen != Screen.Main && screen != Screen.Playlists) return@LaunchedEffect
+        val auth = readAuth(prefs) ?: return@LaunchedEffect
+        if (library.isEmpty()) libraryLoading = true
+        try {
+            val result = withContext(Dispatchers.IO) { loadPlaylists(auth) }
+            writeAuth(prefs, result.first)
+            writeLibrary(prefs, result.second)
+            library = result.second
+            libraryError = null
+        } catch (_: YouTubeAuthExpired) {
+            clearAuth(prefs)
+            session = Session(signedIn = false, confirmed = false, enabledIds = emptyList())
+            writeSession(prefs, session)
+            draft = emptyList()
+            library = emptyList()
+            screen = Screen.Login
+        } catch (_: Exception) {
+            libraryError = "Couldn't load your playlists."
+        } finally {
+            libraryLoading = false
+        }
+    }
+
     val consumeBack = pending != null || screen !is Screen.Main
     BackHandler(enabled = consumeBack) {
         when {
@@ -147,25 +178,34 @@ fun MindFlowRoot() {
 
     Box(Modifier.fillMaxSize().background(Bg)) {
         when (val current = screen) {
-            Screen.Login -> LoginScreen(onSignIn = {
-                session = session.copy(signedIn = true, confirmed = false)
+            Screen.Login -> LoginScreen(onSignedIn = { auth ->
+                writeAuth(prefs, auth)
+                session = Session(signedIn = true, confirmed = false, enabledIds = emptyList())
                 writeSession(prefs, session)
-                draft = session.enabledIds
+                draft = emptyList()
+                library = emptyList()
+                libraryError = null
                 screen = Screen.Playlists
             })
             Screen.Playlists -> PlaylistScreen(
+                playlists = library,
                 draft = draft,
                 canBack = session.confirmed && pending == null,
                 enabled = pending == null,
+                loading = libraryLoading,
+                error = libraryError,
                 onToggle = { id ->
                     draft = if (draft.contains(id)) draft.filterNot { it == id } else draft + id
                 },
                 onOk = {
-                    val enabled = draft.filter { id -> PLAYLISTS.any { it.id == id } }
-                    session = Session(signedIn = true, confirmed = true, enabledIds = enabled)
-                    writeSession(prefs, session)
-                    draft = enabled
-                    screen = Screen.Main
+                    if (!(libraryLoading && library.isEmpty())) {
+                        val known = library.map { it.id }.toSet()
+                        val enabled = draft.filter { known.contains(it) }
+                        session = Session(signedIn = true, confirmed = true, enabledIds = enabled)
+                        writeSession(prefs, session)
+                        draft = enabled
+                        screen = Screen.Main
+                    }
                 },
                 onBack = {
                     draft = session.enabledIds
@@ -173,7 +213,7 @@ fun MindFlowRoot() {
                 },
             )
             Screen.Main -> MainScreen(
-                playlists = PLAYLISTS.filter { session.enabledIds.contains(it.id) },
+                playlists = library.filter { session.enabledIds.contains(it.id) },
                 enabled = pending == null,
                 onOpen = { pending = it },
                 onPlaylists = {
@@ -211,26 +251,101 @@ fun MindFlowRoot() {
 }
 
 @Composable
-private fun LoginScreen(onSignIn: () -> Unit) {
+private fun LoginScreen(onSignedIn: (YtAuth) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var phase by remember { mutableStateOf("idle") }
+    var userCode by remember { mutableStateOf("") }
+    var verifyUrl by remember { mutableStateOf("https://www.google.com/device") }
+    var message by remember { mutableStateOf<String?>(null) }
+    var job by remember { mutableStateOf<Job?>(null) }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(phase) { runCatching { focus.requestFocus() } }
+    BackHandler(enabled = phase == "starting" || phase == "waiting") {
+        job?.cancel()
+        phase = "idle"
+        message = null
+    }
     Box(Modifier.fillMaxSize().padding(48.dp), contentAlignment = Alignment.Center) {
         Column(
-            Modifier.width(440.dp).clip(RoundedCornerShape(36.dp)).background(Surface).border(1.dp, Border, RoundedCornerShape(36.dp)).padding(24.dp),
+            Modifier.width(520.dp).clip(RoundedCornerShape(36.dp)).background(Surface).border(1.dp, Border, RoundedCornerShape(36.dp)).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text("MindFlow", color = Fg, fontFamily = FontFamily.Serif, fontSize = 56.sp, fontWeight = FontWeight.Medium)
-            Text("Sign in with YouTube to choose the playlists on this screen.", color = Muted, fontSize = 18.sp)
-            TvButton("Sign in with YouTube", onSignIn, primary = true, modifier = Modifier.focusRequester(focus))
+            if (phase == "waiting") {
+                Text("On your phone or computer, open Google and enter this code.", color = Muted, fontSize = 18.sp)
+                Text(userCode, color = Fg, fontSize = 40.sp, fontWeight = FontWeight.Medium)
+                Text("google.com/device", color = Muted, fontSize = 18.sp)
+                TvButton(
+                    "Open Google sign-in",
+                    {
+                        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(verifyUrl))
+                        runCatching { context.startActivity(intent) }
+                    },
+                    primary = true,
+                    modifier = Modifier.focusRequester(focus),
+                )
+                TvButton("Cancel", {
+                    job?.cancel()
+                    phase = "idle"
+                    message = null
+                })
+            } else {
+                Text("Sign in with YouTube to choose the playlists on this screen.", color = Muted, fontSize = 18.sp)
+                if (message != null) Text(message.orEmpty(), color = Muted, fontSize = 18.sp)
+                TvButton(
+                    if (phase == "starting") "Contacting Google…" else "Sign in with YouTube",
+                    {
+                        if (phase == "starting" || phase == "waiting") return@TvButton
+                        message = null
+                        phase = "starting"
+                        job = scope.launch {
+                            try {
+                                val started = withContext(Dispatchers.IO) { startDevice() }
+                                userCode = started.userCode
+                                verifyUrl = started.verificationUrl
+                                phase = "waiting"
+                                var interval = started.interval
+                                while (isActive) {
+                                    delay(interval * 1000L)
+                                    val result = withContext(Dispatchers.IO) { pollDevice(started.deviceCode) }
+                                    when (result) {
+                                        TokenPoll.Pending -> Unit
+                                        TokenPoll.Slow -> interval += 5
+                                        is TokenPoll.Ready -> {
+                                            onSignedIn(result.auth)
+                                            return@launch
+                                        }
+                                        is TokenPoll.Failed -> {
+                                            message = result.message
+                                            phase = "error"
+                                            return@launch
+                                        }
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                if (!isActive) return@launch
+                                message = "Couldn't sign in to YouTube."
+                                phase = "error"
+                            }
+                        }
+                    },
+                    primary = true,
+                    modifier = Modifier.focusRequester(focus),
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun PlaylistScreen(
+    playlists: List<Playlist>,
     draft: List<String>,
     canBack: Boolean,
     enabled: Boolean,
+    loading: Boolean,
+    error: String?,
     onToggle: (String) -> Unit,
     onOk: () -> Unit,
     onBack: () -> Unit,
@@ -247,9 +362,12 @@ private fun PlaylistScreen(
         }
         Spacer(Modifier.height(8.dp))
         Text("Turn on the playlists that should appear on the main screen.", color = Muted, fontSize = 18.sp)
+        if (loading && playlists.isEmpty()) Text("Loading your playlists…", color = Muted, fontSize = 18.sp)
+        if (error != null) Text(error, color = Muted, fontSize = 18.sp)
+        if (!loading && error == null && playlists.isEmpty()) Text("This YouTube account has no playlists.", color = Muted, fontSize = 18.sp)
         Spacer(Modifier.height(16.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxSize()) {
-            itemsIndexed(PLAYLISTS, key = { _, item -> item.id }) { index, playlist ->
+            itemsIndexed(playlists, key = { _, item -> item.id }) { index, playlist ->
                 val on = draft.contains(playlist.id)
                 val interaction = remember(playlist.id) { MutableInteractionSource() }
                 val focused by interaction.collectIsFocusedAsState()

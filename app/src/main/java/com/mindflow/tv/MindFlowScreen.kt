@@ -14,6 +14,9 @@ import android.provider.OpenableColumns
 import android.view.Surface
 import android.view.TextureView
 import android.view.ViewGroup
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
@@ -879,10 +882,22 @@ private fun PlayingScreen(title: String, videoId: String, hours: Int, videoUri: 
     val activity = LocalContext.current as Activity
     DisposableEffect(Unit) {
         activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        onDispose { activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+        val audio = activity.getSystemService(AudioManager::class.java)
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build(),
+            )
+            .build()
+        audio.requestAudioFocus(request)
+        onDispose {
+            audio.abandonAudioFocusRequest(request)
+            activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
     Box(Modifier.fillMaxSize().background(Bg)) {
-        YoutubeAudio(videoId)
         if (videoUri != null) {
             LoopVideo(videoUri)
         } else {
@@ -905,17 +920,22 @@ private fun PlayingScreen(title: String, videoId: String, hours: Int, videoUri: 
                 Text(title, color = Fg, fontFamily = FontFamily.Serif, fontSize = 28.sp, fontWeight = FontWeight.Medium)
             }
         }
+        YoutubeAudio(
+            videoId,
+            Modifier.align(Alignment.BottomEnd).padding(12.dp).size(320.dp, 200.dp),
+        )
     }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun YoutubeAudio(videoId: String) {
+private fun YoutubeAudio(videoId: String, modifier: Modifier = Modifier) {
     val web = remember { mutableStateOf<WebView?>(null) }
     DisposableEffect(videoId) {
         onDispose {
             web.value?.apply {
                 stopLoading()
+                onPause()
                 loadUrl("about:blank")
                 destroy()
             }
@@ -932,67 +952,46 @@ private fun YoutubeAudio(videoId: String) {
                 settings.javaScriptEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.domStorageEnabled = true
+                settings.userAgentString = CHROME_UA
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 webChromeClient = WebChromeClient()
-                webViewClient = WebViewClient()
-                loadDataWithBaseURL(
-                    "https://www.youtube.com",
-                    youtubeHtml(videoId),
-                    "text/html",
-                    "utf-8",
-                    null,
+                webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView, url: String) {
+                        kickYouTube(view, 0)
+                    }
+                }
+                onResume()
+                resumeTimers()
+                val safe = if (videoId.matches(Regex("^[A-Za-z0-9_-]{11}$"))) videoId else return@apply
+                loadUrl(
+                    "https://www.youtube.com/embed/$safe?autoplay=1&playsinline=1&controls=0&rel=0&modestbranding=1",
+                    mapOf("Referer" to "https://www.youtube.com/"),
                 )
                 web.value = this
             }
         },
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier,
     )
 }
 
-private fun youtubeHtml(videoId: String): String {
-    val safe = if (videoId.matches(Regex("^[A-Za-z0-9_-]{11}$"))) videoId else ""
-    return """
-<!DOCTYPE html>
-<html>
-<head>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>html,body{margin:0;background:#0e1110;height:100%}#player{position:absolute;inset:0;width:100%;height:100%}</style>
-</head>
-<body>
-<div id="player"></div>
-<script src="https://www.youtube.com/iframe_api"></script>
-<script>
-var player;
-function forcePlay() {
-  if (!player || !player.playVideo) return;
-  player.unMute();
-  player.setVolume(100);
-  var state = player.getPlayerState ? player.getPlayerState() : -1;
-  if (state !== 1) player.playVideo();
-}
-function onYouTubeIframeAPIReady() {
-  player = new YT.Player("player", {
-    videoId: "$safe",
-    playerVars: { autoplay: 1, controls: 0, modestbranding: 1, playsinline: 1, rel: 0 },
-    events: {
-      onReady: function (event) { forcePlay(); },
-      onStateChange: function (event) {
-        if (event.data === -1 || event.data === 5) forcePlay();
-      }
-    }
-  });
-}
-var tries = 0;
-var kick = setInterval(function () {
-  tries += 1;
-  forcePlay();
-  if (tries > 20) clearInterval(kick);
-}, 500);
-</script>
-</body>
-</html>
-""".trimIndent()
+private const val CHROME_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+private fun kickYouTube(view: WebView, tries: Int) {
+    if (tries > 20) return
+    view.evaluateJavascript(
+        """
+        (function(){
+          var video = document.querySelector('video');
+          if (video) { video.muted = false; video.volume = 1; video.play(); }
+          var button = document.querySelector('.ytp-large-play-button, .ytp-play-button');
+          if (button) button.click();
+        })();
+        """.trimIndent(),
+        null,
+    )
+    view.postDelayed({ kickYouTube(view, tries + 1) }, 500)
 }
 
 @Composable

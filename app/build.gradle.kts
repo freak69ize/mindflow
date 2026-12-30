@@ -8,12 +8,18 @@ android {
     namespace = "com.mindflow.tv"
     compileSdk = 35
 
+    val secretProps = java.util.Properties()
+    val secretFile = rootProject.file("secrets.properties")
+    if (secretFile.exists()) secretFile.inputStream().use { secretProps.load(it) }
+    val youtubeClientSecret = secretProps.getProperty("YOUTUBE_CLIENT_SECRET", "")
+
     defaultConfig {
         applicationId = "com.mindflow.tv"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
+        buildConfigField("String", "YOUTUBE_CLIENT_SECRET", "\"$youtubeClientSecret\"")
     }
 
     buildFeatures {

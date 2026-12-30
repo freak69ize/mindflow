@@ -49,6 +49,7 @@ fun pollDevice(deviceCode: String, refreshFallback: String? = null): TokenPoll {
         "https://oauth2.googleapis.com/token",
         mapOf(
             "client_id" to YOUTUBE_CLIENT_ID,
+            "client_secret" to BuildConfig.YOUTUBE_CLIENT_SECRET,
             "device_code" to deviceCode,
             "grant_type" to "urn:ietf:params:oauth:grant-type:device_code",
         ),
@@ -62,6 +63,7 @@ fun refreshAuth(auth: YtAuth): YtAuth {
         "https://oauth2.googleapis.com/token",
         mapOf(
             "client_id" to YOUTUBE_CLIENT_ID,
+            "client_secret" to BuildConfig.YOUTUBE_CLIENT_SECRET,
             "refresh_token" to refresh,
             "grant_type" to "refresh_token",
         ),

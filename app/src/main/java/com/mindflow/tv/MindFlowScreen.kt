@@ -17,10 +17,6 @@ import android.view.ViewGroup
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -80,6 +76,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.ServerSocket
+import java.net.URL
+import kotlin.text.Charsets
 
 private val Bg = Color(0xFF0E1110)
 private val Surface = Color(0xFF171C19)
@@ -920,78 +920,138 @@ private fun PlayingScreen(title: String, videoId: String, hours: Int, videoUri: 
                 Text(title, color = Fg, fontFamily = FontFamily.Serif, fontSize = 28.sp, fontWeight = FontWeight.Medium)
             }
         }
-        YoutubeAudio(
-            videoId,
-            Modifier.align(Alignment.BottomEnd).padding(12.dp).size(320.dp, 200.dp),
-        )
+        YoutubeAudio(videoId)
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun YoutubeAudio(videoId: String, modifier: Modifier = Modifier) {
-    val web = remember { mutableStateOf<WebView?>(null) }
+private fun YoutubeAudio(videoId: String) {
+    val scope = rememberCoroutineScope()
     DisposableEffect(videoId) {
-        onDispose {
-            web.value?.apply {
-                stopLoading()
-                onPause()
-                loadUrl("about:blank")
-                destroy()
-            }
-            web.value = null
-        }
-    }
-    AndroidView(
-        factory = { context ->
-            WebView(context).apply {
-                isFocusable = false
-                isFocusableInTouchMode = false
-                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-                setBackgroundColor(0xFF0E1110.toInt())
-                settings.javaScriptEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.domStorageEnabled = true
-                settings.userAgentString = CHROME_UA
-                CookieManager.getInstance().setAcceptCookie(true)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                webChromeClient = WebChromeClient()
-                webViewClient = object : WebViewClient() {
-                    override fun onPageFinished(view: WebView, url: String) {
-                        kickYouTube(view, 0)
+        val player = MediaPlayer()
+        player.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build(),
+        )
+        val relay = arrayOfNulls<LoopbackAudio>(1)
+        val job = scope.launch(Dispatchers.IO) {
+            val url = runCatching { audioStreamUrl(videoId) }.getOrNull() ?: return@launch
+            if (!isActive) return@launch
+            val loop = LoopbackAudio(url)
+            relay[0] = loop
+            withContext(Dispatchers.Main) {
+                if (!isActive) return@withContext
+                player.setDataSource("http://127.0.0.1:${loop.port}/a")
+                player.setOnPreparedListener { ready ->
+                    try {
+                        ready.start()
+                    } catch (_: Exception) {
                     }
                 }
-                onResume()
-                resumeTimers()
-                val safe = if (videoId.matches(Regex("^[A-Za-z0-9_-]{11}$"))) videoId else return@apply
-                loadUrl(
-                    "https://www.youtube.com/embed/$safe?autoplay=1&playsinline=1&controls=0&rel=0&modestbranding=1",
-                    mapOf("Referer" to "https://www.youtube.com/"),
-                )
-                web.value = this
+                player.setOnErrorListener { _, _, _ -> true }
+                player.prepareAsync()
             }
-        },
-        modifier = modifier,
-    )
+        }
+        onDispose {
+            job.cancel()
+            relay[0]?.close()
+            try {
+                player.setOnPreparedListener(null)
+                player.setOnErrorListener(null)
+                player.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
 }
 
-private const val CHROME_UA =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+private class LoopbackAudio(private val streamUrl: String) : Thread("mindflow-audio") {
+    private val server = ServerSocket(0)
+    val port: Int = server.localPort
 
-private fun kickYouTube(view: WebView, tries: Int) {
-    if (tries > 20) return
-    view.evaluateJavascript(
-        """
-        (function(){
-          var video = document.querySelector('video');
-          if (video) { video.muted = false; video.volume = 1; video.play(); }
-          var button = document.querySelector('.ytp-large-play-button, .ytp-play-button');
-          if (button) button.click();
-        })();
-        """.trimIndent(),
-        null,
-    )
-    view.postDelayed({ kickYouTube(view, tries + 1) }, 500)
+    @Volatile
+    private var open = true
+
+    init {
+        isDaemon = true
+        start()
+    }
+
+    fun close() {
+        open = false
+        try {
+            server.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun run() {
+        while (open) {
+            val client = try {
+                server.accept()
+            } catch (_: Exception) {
+                break
+            }
+            try {
+                client.soTimeout = 2000
+                val request = readHeader(client.getInputStream())
+                val range = request.lineSequence().firstOrNull { it.startsWith("Range:", ignoreCase = true) }?.substringAfter(":")?.trim()
+                val source = URL(streamUrl).openConnection() as HttpURLConnection
+                source.instanceFollowRedirects = true
+                source.setRequestProperty("User-Agent", AUDIO_UA)
+                if (!range.isNullOrBlank()) source.setRequestProperty("Range", range)
+                source.connectTimeout = 20000
+                source.readTimeout = 20000
+                val code = source.responseCode
+                val out = client.getOutputStream()
+                if (code != 200 && code != 206) {
+                    out.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                    source.disconnect()
+                    continue
+                }
+                val type = source.contentType ?: "audio/mp4"
+                val status = if (code == 206) "206 Partial Content" else "200 OK"
+                val head = buildString {
+                    append("HTTP/1.1 ").append(status).append("\r\n")
+                    append("Content-Type: ").append(type).append("\r\n")
+                    append("Accept-Ranges: bytes\r\n")
+                    val length = source.getHeaderField("Content-Length")
+                    if (!length.isNullOrBlank()) append("Content-Length: ").append(length).append("\r\n")
+                    val contentRange = source.getHeaderField("Content-Range")
+                    if (!contentRange.isNullOrBlank()) append("Content-Range: ").append(contentRange).append("\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(head.toByteArray())
+                source.inputStream.use { it.copyTo(out) }
+                out.flush()
+                source.disconnect()
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    client.close()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun readHeader(input: java.io.InputStream): String {
+        val raw = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(1024)
+        while (raw.size() < 8192) {
+            val count = try {
+                input.read(buf)
+            } catch (_: Exception) {
+                break
+            }
+            if (count <= 0) break
+            raw.write(buf, 0, count)
+            if (raw.toString(Charsets.ISO_8859_1.name()).contains("\r\n\r\n")) break
+        }
+        return raw.toString(Charsets.ISO_8859_1.name())
+    }
 }
 
 @Composable

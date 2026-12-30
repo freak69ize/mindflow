@@ -22,7 +22,8 @@
         android:icon="@drawable/ic_launcher"
         android:label="MindFlow"
         android:supportsRtl="true"
-        android:theme="@style/Theme.MindFlow">
+        android:theme="@style/Theme.MindFlow"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"

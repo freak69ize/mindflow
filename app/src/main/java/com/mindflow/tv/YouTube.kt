@@ -93,6 +93,89 @@ fun loadPlaylistVideos(auth: YtAuth, playlistId: String): Pair<YtAuth, List<Vide
     }
 }
 
+internal const val AUDIO_UA =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
+private var visitorCache: Pair<String, Long>? = null
+
+fun audioStreamUrl(videoId: String): String {
+    val visitor = youtubeVisitor()
+    val client = JSONObject()
+        .put("clientName", "VISIONOS")
+        .put("clientVersion", "1.02")
+        .put("deviceMake", "Apple")
+        .put("deviceModel", "RealityDevice17,1")
+        .put("userAgent", AUDIO_UA)
+        .put("osName", "visionOS")
+        .put("osVersion", "26.5.23O471")
+        .put("hl", "en")
+        .put("gl", "US")
+        .put("visitorData", visitor)
+    val body = JSONObject()
+        .put("context", JSONObject().put("client", client))
+        .put("videoId", videoId)
+        .put("contentCheckOk", true)
+        .put("racyCheckOk", true)
+        .put(
+            "playbackContext",
+            JSONObject().put("contentPlaybackContext", JSONObject().put("html5Preference", "HTML5_PREF_WANTS")),
+        )
+    val connection = URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection() as HttpURLConnection
+    connection.requestMethod = "POST"
+    connection.doOutput = true
+    connection.connectTimeout = 20000
+    connection.readTimeout = 20000
+    connection.setRequestProperty("Content-Type", "application/json")
+    connection.setRequestProperty("User-Agent", AUDIO_UA)
+    connection.setRequestProperty("X-YouTube-Client-Name", "101")
+    connection.setRequestProperty("X-YouTube-Client-Version", "1.02")
+    connection.setRequestProperty("X-Goog-Visitor-Id", visitor)
+    connection.setRequestProperty("Origin", "https://www.youtube.com")
+    connection.outputStream.use { it.write(body.toString().toByteArray()) }
+    val code = connection.responseCode
+    val text = (if (code in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader()?.readText().orEmpty()
+    connection.disconnect()
+    if (code !in 200..299) error("audio")
+    val formats = JSONObject(text).optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+    var fallback: String? = null
+    var fallbackBitrate = -1
+    if (formats != null) {
+        for (index in 0 until formats.length()) {
+            val item = formats.optJSONObject(index) ?: continue
+            val mime = item.optString("mimeType")
+            val url = item.optString("url")
+            if (!mime.startsWith("audio/") || url.isBlank()) continue
+            val itag = item.optInt("itag")
+            if (itag == 140 || itag == 141) return url
+            val bitrate = item.optInt("bitrate")
+            if (mime.startsWith("audio/mp4") && bitrate >= fallbackBitrate) {
+                fallback = url
+                fallbackBitrate = bitrate
+            } else if (fallback == null) {
+                fallback = url
+                fallbackBitrate = bitrate
+            }
+        }
+    }
+    return fallback ?: error("audio")
+}
+
+private fun youtubeVisitor(): String {
+    val cached = visitorCache
+    if (cached != null && cached.second > System.currentTimeMillis()) return cached.first
+    val connection = URL("https://www.youtube.com/").openConnection() as HttpURLConnection
+    connection.setRequestProperty("User-Agent", AUDIO_UA)
+    connection.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+    connection.connectTimeout = 20000
+    connection.readTimeout = 20000
+    val html = connection.inputStream.bufferedReader().readText()
+    connection.disconnect()
+    val match = Regex("\"visitorData\":\"([^\"]+)\"").find(html) ?: error("visitor")
+    val value = match.groupValues[1]
+    visitorCache = value to System.currentTimeMillis() + 30 * 60 * 1000
+    return value
+}
+
 fun readAuth(prefs: SharedPreferences): YtAuth? {
     val access = prefs.getString("ytAccess", null) ?: return null
     val expires = prefs.getLong("ytExpires", 0L)

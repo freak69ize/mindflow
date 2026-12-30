@@ -1,3 +1,5 @@
+@file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package com.mindflow.tv
 
 import android.annotation.SuppressLint
@@ -6,18 +8,28 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
-import android.media.MediaPlayer
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import android.view.Surface
 import android.view.TextureView
 import android.view.ViewGroup
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.widget.FrameLayout
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -925,39 +937,53 @@ private fun YoutubeAudio(videoId: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     DisposableEffect(videoId) {
-        val player = MediaPlayer()
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent(AUDIO_UA)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(20_000)
+            .setReadTimeoutMs(20_000)
+            .setDefaultRequestProperties(mapOf("Referer" to "https://www.youtube.com/", "Origin" to "https://www.youtube.com"))
+        val sourceFactory = ProgressiveMediaSource.Factory(http, object : ExtractorsFactory {
+            override fun createExtractors(): Array<Extractor> = arrayOf(FragmentedMp4Extractor(), Mp4Extractor())
+        })
+        val player = ExoPlayer.Builder(context)
+            .setMediaSourceFactory(sourceFactory)
+            .build()
         player.setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build(),
+            true,
         )
+        var retried = false
+        player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                if (retried) return
+                retried = true
+                scope.launch(Dispatchers.IO) {
+                    val url = runCatching { audioStreamUrl(videoId) }.getOrNull() ?: return@launch
+                    withContext(Dispatchers.Main) {
+                        if (!isActive) return@withContext
+                        player.setMediaItem(MediaItem.fromUri(url))
+                        player.prepare()
+                        player.play()
+                    }
+                }
+            }
+        })
         val job = scope.launch(Dispatchers.IO) {
             val url = runCatching { audioStreamUrl(videoId) }.getOrNull() ?: return@launch
             withContext(Dispatchers.Main) {
                 if (!isActive) return@withContext
-                try {
-                    player.setDataSource(context, Uri.parse(url), mapOf("User-Agent" to AUDIO_UA))
-                    player.setOnPreparedListener { ready ->
-                        try {
-                            ready.start()
-                        } catch (_: Exception) {
-                        }
-                    }
-                    player.setOnErrorListener { _, _, _ -> true }
-                    player.prepareAsync()
-                } catch (_: Exception) {
-                }
+                player.setMediaItem(MediaItem.fromUri(url))
+                player.prepare()
+                player.play()
             }
         }
         onDispose {
             job.cancel()
-            try {
-                player.setOnPreparedListener(null)
-                player.setOnErrorListener(null)
-                player.release()
-            } catch (_: Exception) {
-            }
+            player.release()
         }
     }
 }
@@ -981,62 +1007,40 @@ private fun LoopVideo(uri: Uri) {
 }
 
 @SuppressLint("ViewConstructor")
-private class LoopVideoView(context: Context, private val uri: Uri) : TextureView(context), TextureView.SurfaceTextureListener {
-    private var player: MediaPlayer? = null
+private class LoopVideoView(context: Context, private val uri: Uri) : TextureView(context) {
+    private val player: ExoPlayer = ExoPlayer.Builder(context).build()
 
     init {
-        surfaceTextureListener = this
-    }
-
-    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-        val mp = MediaPlayer()
-        player = mp
-        mp.setSurface(Surface(surface))
-        try {
-            mp.setDataSource(context, uri)
-            mp.isLooping = true
-            mp.setVolume(0f, 0f)
-            mp.setOnVideoSizeChangedListener { _, videoWidth, videoHeight ->
-                cover(width, height, videoWidth, videoHeight)
+        player.setVideoTextureView(this)
+        player.repeatMode = Player.REPEAT_MODE_ONE
+        player.volume = 0f
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
+            .build()
+        player.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (width > 0 && height > 0 && videoSize.width > 0 && videoSize.height > 0) {
+                    cover(width, height, videoSize.width, videoSize.height)
+                }
             }
-            mp.setOnPreparedListener { prepared ->
-                cover(width, height, prepared.videoWidth, prepared.videoHeight)
-                prepared.start()
-            }
-            mp.prepareAsync()
-        } catch (_: Exception) {
-            mp.release()
-            player = null
-        }
+        })
+        player.setMediaItem(MediaItem.fromUri(uri))
+        player.prepare()
+        player.play()
     }
 
-    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-        val mp = player ?: return
-        if (mp.videoWidth > 0) cover(width, height, mp.videoWidth, mp.videoHeight)
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val video = player.videoSize
+        if (w > 0 && h > 0 && video.width > 0 && video.height > 0) cover(w, h, video.width, video.height)
     }
-
-    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-        releasePlayer()
-        return true
-    }
-
-    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
 
     fun releasePlayer() {
-        player?.run {
-            setOnPreparedListener(null)
-            setOnVideoSizeChangedListener(null)
-            try {
-                stop()
-            } catch (_: Exception) {
-            }
-            release()
-        }
-        player = null
+        player.release()
     }
 
     private fun cover(viewW: Int, viewH: Int, videoW: Int, videoH: Int) {
-        if (viewW == 0 || viewH == 0 || videoW == 0 || videoH == 0) return
         val viewRatio = viewW.toFloat() / viewH
         val videoRatio = videoW.toFloat() / videoH
         val scaleX: Float

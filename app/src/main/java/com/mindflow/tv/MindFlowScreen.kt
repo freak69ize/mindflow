@@ -14,6 +14,7 @@ import android.provider.OpenableColumns
 import android.view.Surface
 import android.view.TextureView
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -92,8 +93,9 @@ private sealed interface Screen {
     data object Login : Screen
     data object Playlists : Screen
     data object Main : Screen
+    data class Videos(val playlist: Playlist) : Screen
     data object Settings : Screen
-    data class Playing(val playlist: Playlist, val hours: Int) : Screen
+    data class Playing(val playlist: Playlist, val video: VideoItem, val hours: Int) : Screen
 }
 
 private data class Session(val signedIn: Boolean, val confirmed: Boolean, val enabledIds: List<String>)
@@ -119,10 +121,14 @@ fun MindFlowRoot() {
             },
         )
     }
-    var pending by remember { mutableStateOf<Playlist?>(null) }
+    var pending by remember { mutableStateOf<VideoItem?>(null) }
     var library by remember { mutableStateOf(if (savedAuth == null) emptyList() else readLibrary(prefs)) }
     var libraryLoading by remember { mutableStateOf(false) }
     var libraryError by remember { mutableStateOf<String?>(null) }
+    var clips by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+    var clipsFor by remember { mutableStateOf<String?>(null) }
+    var clipsLoading by remember { mutableStateOf(false) }
+    var clipsError by remember { mutableStateOf<String?>(null) }
     var videoUri by remember { mutableStateOf(prefs.getString("videoUri", null)?.let(Uri::parse)) }
     var videoName by remember { mutableStateOf(videoUri?.let { displayName(context, it) }) }
 
@@ -164,12 +170,43 @@ fun MindFlowRoot() {
         }
     }
 
+    LaunchedEffect(screen) {
+        val current = screen
+        if (current !is Screen.Videos) return@LaunchedEffect
+        if (clipsFor == current.playlist.id && clips.isNotEmpty()) return@LaunchedEffect
+        val auth = readAuth(prefs) ?: return@LaunchedEffect
+        clipsLoading = true
+        clipsError = null
+        try {
+            val result = withContext(Dispatchers.IO) { loadPlaylistVideos(auth, current.playlist.id) }
+            writeAuth(prefs, result.first)
+            clips = result.second
+            clipsFor = current.playlist.id
+            clipsError = null
+        } catch (_: YouTubeAuthExpired) {
+            clearAuth(prefs)
+            session = Session(signedIn = false, confirmed = false, enabledIds = emptyList())
+            writeSession(prefs, session)
+            draft = emptyList()
+            library = emptyList()
+            clips = emptyList()
+            screen = Screen.Login
+        } catch (_: Exception) {
+            clipsError = "Couldn't load the videos in this playlist."
+        } finally {
+            clipsLoading = false
+        }
+    }
+
     val consumeBack = pending != null || screen !is Screen.Main
     BackHandler(enabled = consumeBack) {
+        val current = screen
         when {
             pending != null -> pending = null
-            screen is Screen.Playing || screen is Screen.Settings -> screen = Screen.Main
-            screen is Screen.Playlists && session.confirmed -> {
+            current is Screen.Playing -> screen = Screen.Videos(current.playlist)
+            current is Screen.Videos -> screen = Screen.Main
+            current is Screen.Settings -> screen = Screen.Main
+            current is Screen.Playlists && session.confirmed -> {
                 draft = session.enabledIds
                 screen = Screen.Main
             }
@@ -215,12 +252,26 @@ fun MindFlowRoot() {
             Screen.Main -> MainScreen(
                 playlists = library.filter { session.enabledIds.contains(it.id) },
                 enabled = pending == null,
-                onOpen = { pending = it },
+                onOpen = {
+                    clips = emptyList()
+                    clipsFor = null
+                    clipsError = null
+                    screen = Screen.Videos(it)
+                },
                 onPlaylists = {
                     draft = session.enabledIds
                     screen = Screen.Playlists
                 },
                 onSettings = { screen = Screen.Settings },
+            )
+            is Screen.Videos -> VideosScreen(
+                playlist = current.playlist,
+                videos = if (clipsFor == current.playlist.id) clips else emptyList(),
+                loading = clipsLoading && clipsFor != current.playlist.id || (clipsLoading && clips.isEmpty()),
+                error = clipsError,
+                enabled = pending == null,
+                onOpen = { pending = it },
+                onBack = { screen = Screen.Main },
             )
             Screen.Settings -> SettingsScreen(
                 activity = activity,
@@ -230,19 +281,23 @@ fun MindFlowRoot() {
                 onBack = { screen = Screen.Main },
             )
             is Screen.Playing -> PlayingScreen(
-                playlist = current.playlist,
+                title = current.video.title,
+                videoId = current.video.id,
                 hours = current.hours,
                 videoUri = videoUri,
-                onStop = { screen = Screen.Main },
+                onStop = { screen = Screen.Videos(current.playlist) },
             )
         }
         val chosen = pending
         if (chosen != null) {
             DurationDialog(
-                playlist = chosen,
+                title = chosen.title,
                 onPick = { hours ->
-                    pending = null
-                    screen = Screen.Playing(chosen, hours)
+                    val current = screen
+                    if (current is Screen.Videos) {
+                        pending = null
+                        screen = Screen.Playing(current.playlist, chosen, hours)
+                    }
                 },
                 onBack = { pending = null },
             )
@@ -509,7 +564,64 @@ private fun MainScreen(
 }
 
 @Composable
-private fun DurationDialog(playlist: Playlist, onPick: (Int) -> Unit, onBack: () -> Unit) {
+private fun VideosScreen(
+    playlist: Playlist,
+    videos: List<VideoItem>,
+    loading: Boolean,
+    error: String?,
+    enabled: Boolean,
+    onOpen: (VideoItem) -> Unit,
+    onBack: () -> Unit,
+) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(playlist.id, videos.size, loading) { runCatching { focus.requestFocus() } }
+    Column(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 28.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(playlist.title, color = Fg, fontFamily = FontFamily.Serif, fontSize = 40.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            TvButton("Back", onBack, enabled = enabled, modifier = if (videos.isEmpty()) Modifier.focusRequester(focus) else Modifier)
+        }
+        Spacer(Modifier.height(12.dp))
+        if (loading && videos.isEmpty()) Text("Loading videos…", color = Muted, fontSize = 18.sp)
+        if (error != null) Text(error, color = Muted, fontSize = 18.sp)
+        if (!loading && error == null && videos.isEmpty()) Text("This playlist has no videos.", color = Muted, fontSize = 18.sp)
+        if (videos.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(240.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                gridItems(videos, key = { it.id }) { video ->
+                    val interaction = remember(video.id) { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    val first = video.id == videos.first().id
+                    Column(
+                        Modifier
+                            .then(if (first) Modifier.focusRequester(focus) else Modifier)
+                            .clip(ShapeLg)
+                            .background(Surface)
+                            .border(2.dp, if (focused) Accent else Border, ShapeLg)
+                            .clickable(interactionSource = interaction, indication = null, enabled = enabled) { onOpen(video) }
+                            .padding(10.dp),
+                    ) {
+                        AsyncImage(
+                            model = video.thumb,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().height(124.dp).clip(ShapeMd).background(Surface2),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(video.title, color = Fg, fontSize = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DurationDialog(title: String, onPick: (Int) -> Unit, onBack: () -> Unit) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     Box(Modifier.fillMaxSize().background(Color(0xCC0E1110)).padding(48.dp), contentAlignment = Alignment.Center) {
@@ -517,7 +629,7 @@ private fun DurationDialog(playlist: Playlist, onPick: (Int) -> Unit, onBack: ()
             Modifier.width(420.dp).clip(RoundedCornerShape(28.dp)).background(Surface).border(1.dp, Border, RoundedCornerShape(28.dp)).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(playlist.title, color = Fg, fontFamily = FontFamily.Serif, fontSize = 32.sp, fontWeight = FontWeight.Medium)
+            Text(title, color = Fg, fontFamily = FontFamily.Serif, fontSize = 32.sp, fontWeight = FontWeight.Medium)
             Text("Play audio for", color = Muted, fontSize = 18.sp)
             listOf(1, 2, 3).forEach { hours ->
                 TvButton(
@@ -747,7 +859,7 @@ private fun UpgradeDialog(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun PlayingScreen(playlist: Playlist, hours: Int, videoUri: Uri?, onStop: () -> Unit) {
+private fun PlayingScreen(title: String, videoId: String, hours: Int, videoUri: Uri?, onStop: () -> Unit) {
     val focus = remember { FocusRequester() }
     var left by remember(hours) { mutableStateOf(hours * 3_600_000L) }
     LaunchedEffect(hours) {
@@ -770,7 +882,7 @@ private fun PlayingScreen(playlist: Playlist, hours: Int, videoUri: Uri?, onStop
         onDispose { activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
     Box(Modifier.fillMaxSize().background(Bg)) {
-        YoutubeAudio(playlist.id)
+        YoutubeAudio(videoId)
         if (videoUri != null) {
             LoopVideo(videoUri)
         } else {
@@ -790,7 +902,7 @@ private fun PlayingScreen(playlist: Playlist, hours: Int, videoUri: Uri?, onStop
             Column(
                 Modifier.clip(ShapeMd).background(Color(0xC70E1110)).border(1.dp, Color(0x2EE8EEE9), ShapeMd).padding(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                Text(playlist.title, color = Fg, fontFamily = FontFamily.Serif, fontSize = 28.sp, fontWeight = FontWeight.Medium)
+                Text(title, color = Fg, fontFamily = FontFamily.Serif, fontSize = 28.sp, fontWeight = FontWeight.Medium)
             }
         }
     }
@@ -798,9 +910,9 @@ private fun PlayingScreen(playlist: Playlist, hours: Int, videoUri: Uri?, onStop
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun YoutubeAudio(playlistId: String) {
+private fun YoutubeAudio(videoId: String) {
     val web = remember { mutableStateOf<WebView?>(null) }
-    DisposableEffect(playlistId) {
+    DisposableEffect(videoId) {
         onDispose {
             web.value?.apply {
                 stopLoading()
@@ -820,11 +932,13 @@ private fun YoutubeAudio(playlistId: String) {
                 settings.javaScriptEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.domStorageEnabled = true
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 webChromeClient = WebChromeClient()
                 webViewClient = WebViewClient()
                 loadDataWithBaseURL(
                     "https://www.youtube.com",
-                    youtubeHtml(playlistId),
+                    youtubeHtml(videoId),
                     "text/html",
                     "utf-8",
                     null,
@@ -836,18 +950,50 @@ private fun YoutubeAudio(playlistId: String) {
     )
 }
 
-private fun youtubeHtml(playlistId: String): String = """
+private fun youtubeHtml(videoId: String): String {
+    val safe = if (videoId.matches(Regex("^[A-Za-z0-9_-]{11}$"))) videoId else ""
+    return """
 <!DOCTYPE html>
 <html>
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<style>html,body{margin:0;background:#0e1110;height:100%}iframe{position:absolute;inset:0;width:100%;height:100%;border:0}</style>
+<style>html,body{margin:0;background:#0e1110;height:100%}#player{position:absolute;inset:0;width:100%;height:100%}</style>
 </head>
 <body>
-<iframe src="https://www.youtube.com/embed/videoseries?list=$playlistId&autoplay=1&controls=0&modestbranding=1&playsinline=1&rel=0" allow="autoplay; encrypted-media"></iframe>
+<div id="player"></div>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+var player;
+function forcePlay() {
+  if (!player || !player.playVideo) return;
+  player.unMute();
+  player.setVolume(100);
+  var state = player.getPlayerState ? player.getPlayerState() : -1;
+  if (state !== 1) player.playVideo();
+}
+function onYouTubeIframeAPIReady() {
+  player = new YT.Player("player", {
+    videoId: "$safe",
+    playerVars: { autoplay: 1, controls: 0, modestbranding: 1, playsinline: 1, rel: 0 },
+    events: {
+      onReady: function (event) { forcePlay(); },
+      onStateChange: function (event) {
+        if (event.data === -1 || event.data === 5) forcePlay();
+      }
+    }
+  });
+}
+var tries = 0;
+var kick = setInterval(function () {
+  tries += 1;
+  forcePlay();
+  if (tries > 20) clearInterval(kick);
+}, 500);
+</script>
 </body>
 </html>
 """.trimIndent()
+}
 
 @Composable
 private fun LoopVideo(uri: Uri) {

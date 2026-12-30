@@ -83,6 +83,16 @@ fun loadPlaylists(auth: YtAuth): Pair<YtAuth, List<Playlist>> {
     }
 }
 
+fun loadPlaylistVideos(auth: YtAuth, playlistId: String): Pair<YtAuth, List<VideoItem>> {
+    var current = if (auth.expiresAt <= System.currentTimeMillis() + 30_000) refreshAuth(auth) else auth
+    return try {
+        current to fetchVideos(current.accessToken, playlistId)
+    } catch (_: YouTubeAuthExpired) {
+        current = refreshAuth(current)
+        current to fetchVideos(current.accessToken, playlistId)
+    }
+}
+
 fun readAuth(prefs: SharedPreferences): YtAuth? {
     val access = prefs.getString("ytAccess", null) ?: return null
     val expires = prefs.getLong("ytExpires", 0L)
@@ -162,6 +172,44 @@ private fun fetchPlaylists(accessToken: String): List<Playlist> {
                 val title = snippet.optString("title")
                 if (id.isBlank() || title.isBlank()) continue
                 collected.add(Playlist(id, title, snippet.optString("channelTitle"), thumbUrl(snippet)))
+            }
+        }
+        page = json.optString("nextPageToken").ifBlank { null }
+        if (page == null) return collected
+    }
+    return collected
+}
+
+private fun fetchVideos(accessToken: String, playlistId: String): List<VideoItem> {
+    val collected = mutableListOf<VideoItem>()
+    var page: String? = null
+    repeat(4) {
+        val url = buildString {
+            append("https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=50&playlistId=")
+            append(URLEncoder.encode(playlistId, "UTF-8"))
+            if (!page.isNullOrBlank()) append("&pageToken=").append(URLEncoder.encode(page, "UTF-8"))
+        }
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.setRequestProperty("Authorization", "Bearer $accessToken")
+        connection.setRequestProperty("Accept", "application/json")
+        connection.connectTimeout = 20000
+        connection.readTimeout = 20000
+        val code = connection.responseCode
+        val text = (if (code in 200..299) connection.inputStream else connection.errorStream)?.bufferedReader()?.readText().orEmpty()
+        connection.disconnect()
+        if (code == 401) throw YouTubeAuthExpired()
+        if (code !in 200..299) error("videos")
+        val json = JSONObject(text)
+        val items = json.optJSONArray("items")
+        if (items != null) {
+            for (index in 0 until items.length()) {
+                val snippet = items.optJSONObject(index)?.optJSONObject("snippet") ?: continue
+                val videoId = snippet.optJSONObject("resourceId")?.optString("videoId").orEmpty()
+                val title = snippet.optString("title")
+                if (videoId.isBlank() || title.isBlank() || title == "Deleted video" || title == "Private video") continue
+                val author = snippet.optString("videoOwnerChannelTitle").ifBlank { snippet.optString("channelTitle") }
+                val thumb = thumbUrl(snippet).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
+                collected.add(VideoItem(videoId, title, author, thumb))
             }
         }
         page = json.optString("nextPageToken").ifBlank { null }

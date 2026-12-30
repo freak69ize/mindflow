@@ -13,13 +13,19 @@ private const val SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
 
 data class YtAuth(val accessToken: String, val refreshToken: String?, val expiresAt: Long)
 
-data class DeviceStart(val deviceCode: String, val userCode: String, val verificationUrl: String, val interval: Int)
+data class DeviceStart(
+    val deviceCode: String,
+    val userCode: String,
+    val verificationUrl: String,
+    val interval: Int,
+    val expiresIn: Int,
+)
 
 sealed class TokenPoll {
     data object Pending : TokenPoll()
     data object Slow : TokenPoll()
     data class Ready(val auth: YtAuth) : TokenPoll()
-    data class Failed(val message: String) : TokenPoll()
+    data class Failed(val message: String, val expired: Boolean = false, val denied: Boolean = false) : TokenPoll()
 }
 
 class YouTubeAuthExpired : Exception()
@@ -35,7 +41,7 @@ fun startDevice(): DeviceStart {
     val url = json.optString("verification_uri_complete").ifBlank {
         json.optString("verification_url").ifBlank { json.optString("verification_uri", "https://www.google.com/device") }
     }
-    return DeviceStart(code, user, url, json.optInt("interval", 5).coerceAtLeast(5))
+    return DeviceStart(code, user, url, json.optInt("interval", 5).coerceAtLeast(5), json.optInt("expires_in", 1800).coerceAtLeast(300))
 }
 
 fun pollDevice(deviceCode: String, refreshFallback: String? = null): TokenPoll {
@@ -175,8 +181,8 @@ private fun readToken(json: JSONObject, refreshFallback: String?): TokenPoll {
     val error = json.optString("error")
     if (error == "authorization_pending") return TokenPoll.Pending
     if (error == "slow_down") return TokenPoll.Slow
-    if (error == "access_denied") return TokenPoll.Failed("Sign-in was cancelled.")
-    if (error == "expired_token") return TokenPoll.Failed("That code expired. Try again.")
+    if (error == "access_denied") return TokenPoll.Failed("Sign-in was cancelled.", denied = true)
+    if (error == "expired_token") return TokenPoll.Failed("That code expired. Try again.", expired = true)
     val access = json.optString("access_token")
     val expires = json.optInt("expires_in")
     if (access.isBlank() || expires <= 0) {

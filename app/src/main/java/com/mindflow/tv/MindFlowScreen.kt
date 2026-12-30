@@ -306,9 +306,17 @@ private fun LoginScreen(onSignedIn: (YtAuth) -> Unit) {
                                 verifyUrl = started.verificationUrl
                                 phase = "waiting"
                                 var interval = started.interval
-                                while (isActive) {
+                                var deviceCode = started.deviceCode
+                                val deadline = System.currentTimeMillis() + started.expiresIn.coerceAtLeast(300) * 1000L
+                                while (isActive && System.currentTimeMillis() < deadline) {
                                     delay(interval * 1000L)
-                                    val result = withContext(Dispatchers.IO) { pollDevice(started.deviceCode) }
+                                    if (!isActive || System.currentTimeMillis() >= deadline) break
+                                    val result = try {
+                                        withContext(Dispatchers.IO) { pollDevice(deviceCode) }
+                                    } catch (_: Exception) {
+                                        if (!isActive) return@launch
+                                        continue
+                                    }
                                     when (result) {
                                         TokenPoll.Pending -> Unit
                                         TokenPoll.Slow -> interval += 5
@@ -317,12 +325,32 @@ private fun LoginScreen(onSignedIn: (YtAuth) -> Unit) {
                                             return@launch
                                         }
                                         is TokenPoll.Failed -> {
-                                            message = result.message
-                                            phase = "error"
-                                            return@launch
+                                            if (result.denied) {
+                                                message = result.message
+                                                phase = "error"
+                                                return@launch
+                                            }
+                                            if (result.expired && System.currentTimeMillis() + 60_000 < deadline) {
+                                                val next = try {
+                                                    withContext(Dispatchers.IO) { startDevice() }
+                                                } catch (_: Exception) {
+                                                    null
+                                                }
+                                                if (next != null) {
+                                                    deviceCode = next.deviceCode
+                                                    interval = next.interval
+                                                    userCode = next.userCode
+                                                    verifyUrl = next.verificationUrl
+                                                }
+                                            } else if (result.expired) {
+                                                break
+                                            }
                                         }
                                     }
                                 }
+                                if (!isActive) return@launch
+                                message = "That code expired. Try again."
+                                phase = "error"
                             } catch (_: Exception) {
                                 if (!isActive) return@launch
                                 message = "Couldn't sign in to YouTube."
